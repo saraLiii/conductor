@@ -64,8 +64,9 @@ Your workflow accesses the user data via `output.messages[0].payload`. The `id` 
 
 **Push errors:**
 - `404 Not Found` — the workflow ID does not exist, or the WMQ feature is disabled.
-- `409 Conflict` — workflow is not in `RUNNING` state (completed, failed, terminated, etc.). The message is not stored.
+- `409 Conflict` — workflow is not in `RUNNING` state (completed, failed, terminated, etc.), or it is a native workflow whose code has returned. The message is not stored.
 - `429 Too Many Requests` — queue is full (`maxQueueSize` reached). Caller must back off and retry.
+- `503 Service Unavailable` — a native workflow's execution lock was not acquired in time. The message is not stored. Retry the push.
 
 ### Event loop pattern
 

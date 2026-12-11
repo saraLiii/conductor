@@ -25,8 +25,9 @@ curl -X POST 'http://localhost:8080/api/workflow/3a5b8c2d-1234-5678-9abc-def0123
 | Status | Condition |
 |---|---|
 | `404 Not Found` | The WMQ feature is disabled, or the workflow does not exist. |
-| `409 Conflict` | The workflow is not `RUNNING`, including a state change that races with the push. |
+| `409 Conflict` | The workflow is not `RUNNING`, including a state change that races with the push, or it is a native workflow whose code has returned. |
 | `429 Too Many Requests` | The workflow queue has reached `maxQueueSize`. |
+| `503 Service Unavailable` | A native workflow's execution lock was not acquired in time. Retry the push. |
 
 Conductor triggers an immediate workflow evaluation after a successful push so a waiting `PULL_WORKFLOW_MESSAGES` task can resume. See [Workflow Message Queue](../../wmq/workflow-message-queue.md) and [Pull Workflow Messages task](../configuration/workflowdef/systemtasks/pull-workflow-messages-task.md) for configuration and consumption.
 

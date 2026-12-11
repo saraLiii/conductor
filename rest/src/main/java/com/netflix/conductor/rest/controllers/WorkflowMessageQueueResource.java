@@ -29,9 +29,11 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.netflix.conductor.common.model.WorkflowMessage;
 import com.netflix.conductor.core.exception.NotFoundException;
+import com.netflix.conductor.core.execution.NativeWorkflows;
 import com.netflix.conductor.core.execution.WorkflowExecutor;
 import com.netflix.conductor.dao.WorkflowMessageQueueDAO;
 import com.netflix.conductor.model.WorkflowModel;
+import com.netflix.conductor.service.ExecutionLockService;
 import com.netflix.conductor.service.WorkflowService;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -58,14 +60,17 @@ public class WorkflowMessageQueueResource {
     private final WorkflowService workflowService;
     private final WorkflowMessageQueueDAO dao;
     private final WorkflowExecutor workflowExecutor;
+    private final ExecutionLockService executionLockService;
 
     public WorkflowMessageQueueResource(
             WorkflowService workflowService,
             WorkflowMessageQueueDAO dao,
-            WorkflowExecutor workflowExecutor) {
+            WorkflowExecutor workflowExecutor,
+            ExecutionLockService executionLockService) {
         this.workflowService = workflowService;
         this.dao = dao;
         this.workflowExecutor = workflowExecutor;
+        this.executionLockService = executionLockService;
     }
 
     @PostMapping(
@@ -75,13 +80,13 @@ public class WorkflowMessageQueueResource {
     @Operation(
             summary = "Push a message into a running workflow's message queue",
             description =
-                    "The workflow must be in RUNNING state. The message payload is arbitrary JSON. "
+                    "The workflow must be in RUNNING state and, for a native workflow, its code "
+                            + "must not have returned. The message payload is arbitrary JSON. "
                             + "Returns the generated message ID. "
                             + "If a PULL_WORKFLOW_MESSAGES task is waiting, it will be woken up immediately.")
     public ResponseEntity<String> pushMessage(
             @PathVariable("workflowId") String workflowId,
             @RequestBody Map<String, Object> payload) {
-
         WorkflowModel workflow;
         try {
             workflow = workflowService.getWorkflowModel(workflowId, false);
@@ -90,45 +95,63 @@ public class WorkflowMessageQueueResource {
                     .body("Workflow not found: " + workflowId);
         }
 
-        if (workflow.getStatus() != WorkflowModel.Status.RUNNING) {
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(
-                            "Workflow "
-                                    + workflowId
-                                    + " is not in RUNNING state (current: "
-                                    + workflow.getStatus()
-                                    + ")");
+        // A native workflow is checked and pushed under its execution lock, so a decide that
+        // completes it either sees the message queued or has already ended it.
+        boolean isNative = NativeWorkflows.isNative(workflow);
+        if (isNative && !executionLockService.acquireLock(workflowId)) {
+            LOGGER.warn("Push to workflow {} refused: its execution lock is busy", workflowId);
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body("Workflow " + workflowId + " is busy; retry the push");
         }
-
-        String messageId = UUID.randomUUID().toString();
         WorkflowMessage message =
-                new WorkflowMessage(messageId, workflowId, payload, Instant.now().toString());
-
+                new WorkflowMessage(
+                        UUID.randomUUID().toString(),
+                        workflowId,
+                        payload,
+                        Instant.now().toString());
         try {
-            dao.push(workflowId, message);
-        } catch (IllegalStateException e) {
-            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(e.getMessage());
-        }
+            if (isNative) {
+                try {
+                    workflow = workflowService.getWorkflowModel(workflowId, true);
+                } catch (NotFoundException e) {
+                    return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                            .body("Workflow not found: " + workflowId);
+                }
+            }
+            if (workflow.getStatus() != WorkflowModel.Status.RUNNING) {
+                return notRunning(workflowId, "is not in RUNNING state", workflow);
+            }
+            if (isNative && NativeWorkflows.codeReturned(workflow)) {
+                return ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body("Workflow " + workflowId + " is ending: its code has finished");
+            }
 
-        // Re-validate workflow status after push to catch TOCTOU races where the workflow
-        // transitioned to a terminal state between the initial check and the push.
-        WorkflowModel postPushWorkflow;
-        try {
-            postPushWorkflow = workflowService.getWorkflowModel(workflowId, false);
-        } catch (NotFoundException e) {
-            dao.delete(workflowId);
-            return ResponseEntity.status(HttpStatus.NOT_FOUND)
-                    .body("Workflow not found after push: " + workflowId);
-        }
-        if (postPushWorkflow.getStatus() != WorkflowModel.Status.RUNNING) {
-            dao.delete(workflowId);
-            return ResponseEntity.status(HttpStatus.CONFLICT)
-                    .body(
-                            "Workflow "
-                                    + workflowId
-                                    + " transitioned out of RUNNING state during push (current: "
-                                    + postPushWorkflow.getStatus()
-                                    + ")");
+            try {
+                dao.push(workflowId, message);
+            } catch (IllegalStateException e) {
+                return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(e.getMessage());
+            }
+
+            // The lock covers a native workflow when it is enabled; this covers everything else.
+            WorkflowModel postPushWorkflow;
+            try {
+                postPushWorkflow = workflowService.getWorkflowModel(workflowId, false);
+            } catch (NotFoundException e) {
+                dao.delete(workflowId);
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .body("Workflow not found after push: " + workflowId);
+            }
+            if (postPushWorkflow.getStatus() != WorkflowModel.Status.RUNNING) {
+                dao.delete(workflowId);
+                return notRunning(
+                        workflowId,
+                        "transitioned out of RUNNING state during push",
+                        postPushWorkflow);
+            }
+        } finally {
+            if (isNative) {
+                executionLockService.releaseLock(workflowId);
+            }
         }
 
         // Trigger an immediate workflow evaluation so a waiting PULL_WORKFLOW_MESSAGES
@@ -142,6 +165,19 @@ public class WorkflowMessageQueueResource {
                     e);
         }
 
-        return ResponseEntity.ok(messageId);
+        return ResponseEntity.ok(message.getId());
+    }
+
+    private static ResponseEntity<String> notRunning(
+            String workflowId, String why, WorkflowModel workflow) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(
+                        "Workflow "
+                                + workflowId
+                                + " "
+                                + why
+                                + " (current: "
+                                + workflow.getStatus()
+                                + ")");
     }
 }

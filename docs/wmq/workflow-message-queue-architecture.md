@@ -99,6 +99,8 @@ Every message is a JSON object with the following fields:
 **Validation:**
 - The target workflow must exist.
 - The workflow must be in `RUNNING` status. Pushes to workflows in `PAUSED`, `COMPLETED`, `FAILED`, `TIMED_OUT`, or `TERMINATED` states are rejected with an appropriate HTTP error.
+- For a native workflow, its code must not have returned. A message accepted after that would never be handled, so it is rejected with 409.
+- For a native workflow, the check and the push run under the workflow's execution lock, so a decide that completes the workflow either sees the message queued or has already ended it. If the lock is not acquired in time the endpoint returns 503. Other workflows push without the lock. Every push re-checks the status afterwards, which covers other workflows and a native one when the lock is disabled.
 
 **Feature flag guard:** The REST controller bean is only registered when the WMQ feature is enabled (see [Feature flag](#6-feature-flag)). When disabled, the endpoint does not exist at all — it is absent from Swagger UI and returns 404.
 
@@ -176,12 +178,17 @@ The Redis TTL configured via `conductor.workflow-message-queue.ttlSeconds` (defa
 External caller
   └─ POST /api/workflow/{wfId}/messages  (JSON payload)
        └─ WorkflowMessageQueueResource
-            ├─ Validate workflow exists and is RUNNING
+            ├─ Validate workflow exists
+            ├─ Native workflow: acquire its execution lock (503 if not acquired)
+            ├─ Validate workflow is RUNNING
+            ├─ Native workflow: validate its code has not returned
             ├─ Generate message ID (UUID v4)
             ├─ Serialize message to JSON
             ├─ dao.push(workflowId, message)
             │    └─ RPUSH wmq:{workflowId} <json>
             │    └─ EXPIRE wmq:{workflowId} <ttlSeconds>
+            ├─ Re-check the status (409 and delete the queue if it ended)
+            ├─ Native workflow: release the lock
             ├─ workflowExecutor.decide(workflowId)   ← triggers immediate re-evaluation
             └─ Return message ID to caller
 ```
